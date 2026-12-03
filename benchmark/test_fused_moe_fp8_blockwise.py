@@ -20,28 +20,67 @@ import torch
 import flaggems_vllm
 
 from . import base
-from .test_fused_moe import _SHAPES
 
+VENDOR = flaggems_vllm.vendor_name
 _E4M3 = torch.float8_e4m3fn
 _FMAX = torch.finfo(_E4M3).max
 _BLOCK = (128, 128)
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
+# A device that reports CUDA capability in the Hopper range is not enough: some
+# non-NVIDIA backends report device="cuda" with a Hopper-like capability while
+# their hardware has no native FP8 path. Vendors left unlisted are skipped.
 _OFFICIAL_PRECISION = {
-    "nvidia": (True, True),
-    "mthreads": (True, True),
-    "hygon": (False, True),
-    "metax": (False, True),
-    "thead": (False, True),
+    "nvidia": (True, True),  # Hopper tensor cores support FP8/FP16 mixed precision
+    "mthreads": (True, True),  # hardware-native FP8 compute
+    "hygon": (False, True),  # only the BW1100 (gfx938) generation has an FP8 path
+    "metax": (False, True),  # no FP8 in the compiler MMA intrinsics
+    "thead": (False, True),  # FP8 is not part of the 810E precision list
     "ascend": (False, True),
 }
-_SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(
-    flaggems_vllm.vendor_name, (False, False)
-)
+_SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(VENDOR, (False, False))
 
 # The layer-level FP8 baseline below is wired for NVIDIA first; other vendors
 # are added as their Fp8MoEMethod is validated.
 _FP8_LAYER_VENDORS = {"nvidia"}
+
+_SHAPES = [
+    # Mixtral-like
+    (1, 8, 4096, 14336, 2),
+    (4, 8, 4096, 14336, 2),
+    (16, 8, 4096, 14336, 2),
+    (64, 8, 4096, 14336, 2),
+    (128, 8, 4096, 14336, 2),
+    (256, 8, 4096, 14336, 2),
+    (512, 8, 4096, 14336, 2),
+    # DeepSeek-V3-like (TP=8 shard)
+    (1, 256, 7168, 2048, 8),
+    (4, 256, 7168, 2048, 8),
+    (16, 256, 7168, 2048, 8),
+    (64, 256, 7168, 2048, 8),
+    (128, 256, 7168, 2048, 8),
+    (256, 256, 7168, 2048, 8),
+    # Qwen3.6-35B-A3B, real prefill chunks from the p1024/p4096/p32768 runs.
+    (1036, 256, 2048, 128, 8),
+    (4435, 256, 2048, 128, 8),
+    (4108, 256, 2048, 128, 8),
+    (13422, 256, 2048, 128, 8),
+    (16384, 256, 2048, 128, 8),
+    (1036, 256, 2048, 512, 8),
+    (4435, 256, 2048, 512, 8),
+    (4108, 256, 2048, 512, 8),
+    (13422, 256, 2048, 512, 8),
+    (16384, 256, 2048, 512, 8),
+    # 285B profiling shapes from #1265: prefill M=8192, decode M=1.
+    (8192, 256, 4096, 4096, 8),
+    (1, 256, 4096, 4096, 8),
+]
+
+
+def _get_supported_dtypes():
+    # FP8 W8A8 keeps the activations in bf16; fp16 activation support is
+    # enabled per vendor once the layer baseline is validated on it.
+    return [torch.bfloat16]
 
 
 def _quant_block_weights(num_experts, n, k, weight_scale, device):
@@ -137,7 +176,7 @@ def _get_layer(num_experts, hidden_size, intermediate_size, topk, dtype, force=F
             _LAST_KEY.clear()
             torch.cuda.empty_cache()
         ctx = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=1))
-        prev = torch.get_default_device()
+        previous = torch.get_default_device()
         torch.set_default_device("cuda")
         try:
             with set_current_vllm_config(ctx):
@@ -155,7 +194,7 @@ def _get_layer(num_experts, hidden_size, intermediate_size, topk, dtype, force=F
                     pcp_size=1,
                 )
         finally:
-            torch.set_default_device(prev)
+            torch.set_default_device(previous)
         experts = getattr(runner, "routed_experts", runner)
         _LAYER_CACHE[key] = (experts, experts.quant_method, ctx)
     return _LAYER_CACHE[key]
@@ -217,8 +256,23 @@ def _gems_op(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids):
     )
 
 
+def _get_baseline_op():
+    if VENDOR in _FP8_LAYER_VENDORS:
+        return _vllm_layer_op
+    return None
+
+
 class FusedMoEFP8BlockwiseBenchmark(base.GenericBenchmarkExcluse1D):
     DEFAULT_SHAPE_DESC = "num_tokens, num_experts, hidden_size, intermediate_size, topk"
+
+    def init_user_config(self):
+        super().init_user_config()
+        if self.torch_op is None:
+            self.to_bench_metrics = [
+                metric
+                for metric in self.to_bench_metrics
+                if metric not in ("latency_base", "speedup")
+            ]
 
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
@@ -227,17 +281,17 @@ class FusedMoEFP8BlockwiseBenchmark(base.GenericBenchmarkExcluse1D):
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not (_SUPPORTS_FP8 and flaggems_vllm.vendor_name in _FP8_LAYER_VENDORS),
-    reason="requires vLLM and a validated layer-level FP8 MoE baseline",
+    not _SUPPORTS_FP8,
+    reason="requires native FP8 support (per vendor documentation)",
 )
 def test_fused_moe_fp8_blockwise():
     """Benchmark FlagGems against vLLM's FP8 block-wise FusedMoE layer."""
     bench = FusedMoEFP8BlockwiseBenchmark(
         input_fn=_input_fn,
         op_name="fused_experts_impl",
-        torch_op=_vllm_layer_op,
+        torch_op=_get_baseline_op(),
         gems_op=_gems_op,
-        dtypes=[torch.bfloat16],
+        dtypes=_get_supported_dtypes(),
     )
     bench.run()
 
