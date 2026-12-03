@@ -724,6 +724,76 @@ def apply_moe_activation(
     return output
 
 
+@triton.jit
+def _fp8_absmax_kernel(
+    x_ptr,
+    out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_elements
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    m = tl.max(tl.abs(x))
+    tl.atomic_max(out_ptr, m)
+
+
+@triton.jit
+def _fp8_quantize_per_tensor_kernel(
+    x_ptr,
+    y_ptr,
+    scale_ptr,
+    scale_out_ptr,
+    n_elements,
+    BLOCK_SIZE: tl.constexpr,
+    DYNAMIC: tl.constexpr,
+):
+    pid = tl.program_id(0)
+    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    mask = offs < n_elements
+    if DYNAMIC:
+        amax = tl.load(scale_ptr)
+        if pid == 0:
+            tl.store(scale_out_ptr, amax / 448.0)
+        inv_scale = 448.0 / tl.maximum(amax, 1e-10)
+    else:
+        inv_scale = tl.load(scale_ptr)
+    x = tl.load(x_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    y = x * inv_scale
+    y = tl.minimum(tl.maximum(y, -448.0), 448.0)
+    tl.store(y_ptr + offs, y.to(tl.float8e4nv), mask=mask)
+
+
+def _fp8_quantize_per_tensor_triton(
+    A: torch.Tensor,
+    A_scale: Optional[torch.Tensor] = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-tensor FP8 quantization: Triton amax reduce + fused quantize."""
+    fp8_dtype = torch.float8_e4m3fn
+    src = A if A.is_contiguous() else A.contiguous()
+    out = torch.empty_like(src, dtype=fp8_dtype)
+    n = src.numel()
+    block = 1024
+    grid = (triton.cdiv(n, block),)
+    if A_scale is not None:
+        inv_scale = (1.0 / A_scale.float().view(1)).to(torch.float32)
+        empty = torch.empty(1, device=src.device, dtype=torch.float32)
+        _fp8_quantize_per_tensor_kernel[grid](
+            src, out, inv_scale, empty, n,
+            BLOCK_SIZE=block, DYNAMIC=False, num_warps=4,
+        )
+        return out, A_scale
+    amax_buf = torch.zeros(1, device=src.device, dtype=torch.float32)
+    scale_out = torch.empty(1, device=src.device, dtype=torch.float32)
+    _fp8_absmax_kernel[grid](src, amax_buf, n, BLOCK_SIZE=block, num_warps=4)
+    _fp8_quantize_per_tensor_kernel[grid](
+        src, out, amax_buf, scale_out, n,
+        BLOCK_SIZE=block, DYNAMIC=True, num_warps=4,
+    )
+    return out, scale_out
+
+
 def _fp8_quantize(
     A: torch.Tensor,
     A_scale: Optional[torch.Tensor],
@@ -783,17 +853,8 @@ def _fp8_quantize(
 
     else:
         if A_scale is not None:
-            scale = (
-                A_scale.float().view(1, 1) if A_scale.numel() == 1 else A_scale.float()
-            )
-            A_q = (A.float() / scale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-            return A_q, A_scale
-        else:
-            amax = A.abs().amax().clamp(min=eps).to(torch.float32)
-            scale = amax / fp8_max
-            iscale = 1.0 / scale
-            A_q = (A.float() * iscale).clamp(fp8_min, fp8_max).to(fp8_dtype)
-            return A_q, scale.view(1)
+            return _fp8_quantize_per_tensor_triton(A, A_scale=A_scale)
+        return _fp8_quantize_per_tensor_triton(A)
 
 
 def _int8_quantize(
@@ -1376,6 +1437,19 @@ def fused_moe_kernel(
             + off_experts * stride_be
             + (offs_k[:, None] * stride_bk + offs_pair_bn[None, :] * stride_bn)
         )
+        if use_fp8_w8a8 or use_int8_w8a8:
+            a_scale_ptrs = a_scale_ptr + (offs_token // top_k) * stride_asm
+            gate_bsn = (pid_n * BLOCK_SIZE_N) % N_out // group_n
+            up_bsn = ((pid_n * BLOCK_SIZE_N) % N_out + N_out) // group_n
+            b_scale_gate_ptrs = (
+                b_scale_ptr + off_experts * stride_bse + gate_bsn * stride_bsn
+            )
+            b_scale_up_ptrs = (
+                b_scale_ptr + off_experts * stride_bse + up_bsn * stride_bsn
+            )
+            b_scale_pair_ptrs = (
+                b_scale_ptr + off_experts * stride_bse + offs_pair_bn * stride_bsn
+            )
         pair_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N * 2), dtype=tl.float32)
         for k in range(0, tl.cdiv(K, BLOCK_SIZE_K)):
             if K_DIVISIBLE_BY_BLOCK_K:
@@ -1398,9 +1472,35 @@ def fused_moe_kernel(
                     mask=(offs_k[:, None] < k_remaining) & (offs_pair_bn[None, :] < N),
                     other=0.0,
                 )
-            pair_acc += tl.dot(a, b_pair)
+            if (use_fp8_w8a8 or use_int8_w8a8) and group_k > 0 and group_n > 0:
+                offs_ks = k * BLOCK_SIZE_K // group_k
+                a_scale = tl.load(
+                    a_scale_ptrs + offs_ks * stride_ask, mask=token_mask, other=0.0
+                )
+                b_scale_gate = tl.load(b_scale_gate_ptrs + offs_ks * stride_bsk)
+                b_scale_up = tl.load(b_scale_up_ptrs + offs_ks * stride_bsk)
+                b_scale_pair = tl.where(
+                    offs_pair < BLOCK_SIZE_N, b_scale_gate, b_scale_up
+                )
+                pair_acc += tl.dot(a, b_pair) * (
+                    a_scale[:, None] * b_scale_pair[None, :]
+                )
+            else:
+                pair_acc += tl.dot(a, b_pair)
             a_ptrs += BLOCK_SIZE_K * stride_ak
             b_pair_ptrs += BLOCK_SIZE_K * stride_bk
+
+        if use_fp8_w8a8 or use_int8_w8a8:
+            if group_k > 0 and group_n > 0:
+                pass
+            elif per_channel_quant:
+                a_scale = tl.load(a_scale_ptrs, mask=token_mask, other=0.0)
+                b_scale_pair = tl.load(b_scale_pair_ptrs)
+                pair_acc = pair_acc * (a_scale[:, None] * b_scale_pair[None, :])
+            else:
+                pair_acc = pair_acc * tl.load(a_scale_ptr) * tl.load(
+                    b_scale_ptr + off_experts
+                )
 
         if HAS_BIAS:
             pair_bias_ptrs = (
@@ -1935,6 +2035,29 @@ def invoke_fused_moe_triton_kernel(
     config.update(get_moe_pipeline_config(B.size(2), BLOCK_SIZE_K))
     if block_shape is not None:
         BLOCK_SIZE_K = min(BLOCK_SIZE_K, min(block_shape[0], block_shape[1]))
+
+    # Per-tensor FP8/INT8 with fused SiLU: compute gate+up in one pass. The
+    # pair tile needs 2*BLOCK_SIZE_N columns, so cap N at 64 to stay inside
+    # the Hopper shared-memory budget.
+    if (
+        FUSE_SILU
+        and (use_fp8_w8a8 or use_int8_w8a8)
+        and not per_channel_quant
+        and block_shape is None
+        and "PAIR_GATE_UP_DOT" not in config
+    ):
+        pair_bn = min(int(config.get("BLOCK_SIZE_N", 128)), 64)
+        pair_bm = int(config.get("BLOCK_SIZE_M", 128))
+        pair_stages = int(config.get("num_stages", 3))
+        while (
+            pair_stages > 1
+            and (pair_bm * BLOCK_SIZE_K + BLOCK_SIZE_K * 2 * pair_bn) * 2 * pair_stages
+            > 200_000
+        ):
+            pair_stages -= 1
+        config["BLOCK_SIZE_N"] = pair_bn
+        config["num_stages"] = pair_stages
+        config["PAIR_GATE_UP_DOT"] = True
 
     swap_AB = config.pop("SWAP_AB", False)
     pair_gate_up_dot = config.pop("PAIR_GATE_UP_DOT", False)
