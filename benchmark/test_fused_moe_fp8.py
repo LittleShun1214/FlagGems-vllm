@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
+import os
 
 import pytest
 import torch
@@ -20,6 +20,10 @@ import torch
 import flaggems_vllm
 
 from . import base
+from .test_fused_moe import _SHAPES
+
+_E4M3 = torch.float8_e4m3fn
+_FMAX = torch.finfo(_E4M3).max
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
 # A device that reports CUDA capability in the Hopper range is not enough: some
@@ -37,172 +41,179 @@ _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(
     flaggems_vllm.vendor_name, (False, False)
 )
 
-try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import (
-        fused_experts_impl as vllm_fused_experts_impl,
+# The layer-level FP8 baseline below is wired for NVIDIA first; other vendors
+# are added as their Fp8MoEMethod is validated.
+_FP8_LAYER_VENDORS = {"nvidia"}
+
+
+def _quant_tensor_weights(num_experts, n, k, weight_scale, device):
+    """Quantize random expert weights to FP8 with one scale per expert."""
+    w_q = torch.empty(num_experts, n, k, dtype=_E4M3, device=device)
+    scales = torch.empty(num_experts, dtype=torch.float32, device=device)
+    for e in range(num_experts):
+        w = torch.randn(n, k, device=device, dtype=torch.float16) * weight_scale
+        amax = w.abs().amax().clamp(min=1e-10)
+        scales[e] = amax / _FMAX
+        w_q[e] = (w / amax * _FMAX).clamp(-_FMAX, _FMAX).to(_E4M3)
+    return w_q, scales
+
+
+def _input_fn(shape, dtype, device):
+    num_tokens, num_experts, hidden_size, intermediate_size, topk = shape
+    topk = min(topk, num_experts)
+    torch.manual_seed(0)
+    hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
+    w1, w1_scale = _quant_tensor_weights(
+        num_experts, 2 * intermediate_size, hidden_size,
+        hidden_size ** -0.5, device,
     )
-
-    HAS_VLLM_FUSED_MOE = True
-except ImportError:
-    HAS_VLLM_FUSED_MOE = False
-
-
-def _supports_keyword(op, keyword):
-    try:
-        parameters = inspect.signature(op).parameters
-    except (TypeError, ValueError):
-        return False
-    return keyword in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
+    w2, w2_scale = _quant_tensor_weights(
+        num_experts, hidden_size, intermediate_size,
+        intermediate_size ** -0.5, device,
     )
-
-
-# vLLM versions differ: newer ones require ``inplace`` (no default), older ones
-# do not accept the keyword at all.
-VLLM_FUSED_MOE_SUPPORTS_INPLACE = HAS_VLLM_FUSED_MOE and _supports_keyword(
-    vllm_fused_experts_impl, "inplace"
-)
-
-
-def to_fp8(tensor: torch.Tensor):
-    finfo = torch.finfo(torch.float8_e4m3fn)
-    return torch.round(tensor.clamp(min=finfo.min, max=finfo.max)).to(
-        dtype=torch.float8_e4m3fn
-    )
-
-
-class FusedMoEFP8Benchmark(base.Benchmark):
-    """
-    Benchmark for fused_experts_impl with FP8 W8A8 quantization.
-
-    Weights are pre-quantized to FP8 E4M3 with per-expert scales.
-    Activations are dynamically quantized per-tensor inside the kernel.
-    """
-
-    def __init__(self, op_name, torch_op, dtypes):
-        super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
-
-    def set_shapes(self, shape_file_path=None):
-        # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
-        self.shapes = [
-            # Mixtral-like shapes
-            (1, 8, 4096, 14336, 2),
-            (4, 8, 4096, 14336, 2),
-            (16, 8, 4096, 14336, 2),
-            (64, 8, 4096, 14336, 2),
-            (128, 8, 4096, 14336, 2),
-            (256, 8, 4096, 14336, 2),
-            (512, 8, 4096, 14336, 2),
-            # DeepSeek-V3-like shapes (TP=8 shard)
-            (1, 256, 7168, 2048, 8),
-            (4, 256, 7168, 2048, 8),
-            (16, 256, 7168, 2048, 8),
-            (64, 256, 7168, 2048, 8),
-            (128, 256, 7168, 2048, 8),
-            (256, 256, 7168, 2048, 8),
-            # Qwen3.6-35B-A3B (real production shapes, representative subset)
-            (1, 256, 2048, 128, 8),
-            (16, 256, 2048, 128, 8),
-            (64, 256, 2048, 128, 8),
-            (512, 256, 2048, 128, 8),
-            (1035, 256, 2048, 128, 8),
-        ]
-
-    def get_input_iter(self, cur_dtype):
-        for config in self.shapes:
-            yield from self._fp8_input_fn(config, cur_dtype)
-
-    def _fp8_input_fn(self, config, dtype):
-        num_tokens, num_experts, hidden_size, intermediate_size, topk = config
-        device = flaggems_vllm.device
-        fp8_dtype = torch.float8_e4m3fn
-
-        hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
-
-        # Generate FP8 weights one expert at a time to avoid OOM on large E.
-        w1_fp8 = torch.empty(
-            num_experts,
-            intermediate_size * 2,
-            hidden_size,
-            device=device,
-            dtype=fp8_dtype,
-        )
-        w2_fp8 = torch.empty(
-            num_experts,
-            hidden_size,
-            intermediate_size,
-            device=device,
-            dtype=fp8_dtype,
-        )
-        for e in range(num_experts):
-            w1_fp8[e] = to_fp8(
-                torch.randn(
-                    intermediate_size * 2,
-                    hidden_size,
-                    device=device,
-                    dtype=torch.float16,
-                )
-            )
-            w2_fp8[e] = to_fp8(
-                torch.randn(
-                    hidden_size,
-                    intermediate_size,
-                    device=device,
-                    dtype=torch.float16,
-                )
-            )
-
-        # Synthetic per-expert scales (representative of real quantization)
-        w1_scale = (
-            torch.rand(num_experts, device=device, dtype=torch.float32) * 0.01 + 0.001
-        )
-        w2_scale = (
-            torch.rand(num_experts, device=device, dtype=torch.float32) * 0.01 + 0.001
-        )
-
-        # Routing
-        gating = torch.randn(
-            num_tokens, num_experts, device=device, dtype=torch.float32
-        )
-        topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights.to(dtype)
-
-        yield (
-            hidden_states,
-            w1_fp8,
-            w2_fp8,
-            topk_weights,
-            topk_ids,
-            w1_scale,
-            w2_scale,
-        )
-
-
-def _vllm_fused_moe_fp8_wrapper(
-    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
-):
-    """Wrapper to call vllm fused_experts_impl with FP8."""
-    kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
-    return vllm_fused_experts_impl(
-        hidden_states.clone(),
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
+    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    yield (
+        hidden_states,
         w1,
         w2,
+        w1_scale,
+        w2_scale,
         topk_weights,
-        topk_ids,
-        activation="silu",
-        use_fp8_w8a8=True,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        **kwargs,
+        topk_ids.to(torch.int32),
     )
 
 
-def _gems_fused_moe_fp8_wrapper(
-    hidden_states, w1, w2, topk_weights, topk_ids, w1_scale, w2_scale
+_LAYER_CACHE = {}
+_LAST_KEY = {}
+_DIST_READY = False
+
+
+def _ensure_dist():
+    global _DIST_READY
+    if _DIST_READY:
+        return
+    from vllm.distributed import (
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.platforms import current_platform
+
+    try:
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            backend=current_platform.dist_backend,
+            distributed_init_method="file:///tmp/fp8_layer_dist_" + str(os.getpid()),
+        )
+    except (AssertionError, RuntimeError):
+        pass
+    try:
+        initialize_model_parallel(1, 1)
+    except AssertionError:
+        pass
+    _DIST_READY = True
+
+
+def _get_layer(num_experts, hidden_size, intermediate_size, topk, dtype, force=False):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.parallel import ParallelConfig
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    if force:
+        _LAYER_CACHE.clear()
+        _LAST_KEY.clear()
+        torch.cuda.empty_cache()
+    key = (num_experts, hidden_size, intermediate_size, topk, dtype)
+    if key not in _LAYER_CACHE:
+        if _LAYER_CACHE:
+            _LAYER_CACHE.clear()
+            _LAST_KEY.clear()
+            torch.cuda.empty_cache()
+        ctx = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=1))
+        prev = torch.get_default_device()
+        torch.set_default_device("cuda")
+        try:
+            with set_current_vllm_config(ctx):
+                _ensure_dist()
+                init_workspace_manager(torch.device("cuda"))
+                runner = FusedMoEFactory(
+                    num_experts=num_experts,
+                    top_k=topk,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    params_dtype=dtype,
+                    quant_config=Fp8Config(
+                        weight_block_size=None, activation_scheme="dynamic"
+                    ),
+                    tp_size=1,
+                    dp_size=1,
+                    pcp_size=1,
+                )
+        finally:
+            torch.set_default_device(prev)
+        experts = getattr(runner, "routed_experts", runner)
+        _LAYER_CACHE[key] = (experts, experts.quant_method, ctx)
+    return _LAYER_CACHE[key]
+
+
+def _vllm_layer_op(
+    hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
 ):
-    """Wrapper to call FlagGems fused_experts_impl with FP8."""
+    """Run vLLM's production FP8 W8A8 expert method (layer-level baseline)."""
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+
+    num_experts, _, hidden_size = w1.shape
+    intermediate_size = w2.shape[2]
+    topk = topk_ids.shape[1]
+    key = (
+        w1.data_ptr(),
+        w2.data_ptr(),
+        w1_scale.data_ptr(),
+        w2_scale.data_ptr(),
+        topk,
+        hidden_states.dtype,
+    )
+    force = _LAST_KEY.get("tensor") != key
+    experts, qm, ctx = _get_layer(
+        num_experts, hidden_size, intermediate_size, topk, hidden_states.dtype,
+        force=force,
+    )
+    if force:
+        with set_current_vllm_config(ctx):
+            experts.w13_weight.data.copy_(w1)
+            experts.w2_weight.data.copy_(w2)
+            ws = experts.w13_weight_scale
+            if ws.dim() == 1:
+                ws.data.copy_(w1_scale)
+            elif ws.shape[1] == 2:
+                ws.data.copy_(torch.stack([w1_scale, w1_scale], dim=1))
+            else:
+                ws.data.copy_(w1_scale[:, None].expand_as(ws))
+            ws2 = experts.w2_weight_scale
+            if ws2.dim() == 1:
+                ws2.data.copy_(w2_scale)
+            else:
+                ws2.data.copy_(w2_scale[:, None].expand_as(ws2))
+            qm.process_weights_after_loading(experts)
+        _LAST_KEY["tensor"] = key
+    with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(None, ctx):
+        return qm.apply(
+            layer=experts,
+            x=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+
+
+def _gems_op(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids):
     return flaggems_vllm.ops_experts_impl(
         hidden_states,
         w1,
@@ -215,19 +226,27 @@ def _gems_fused_moe_fp8_wrapper(
     )
 
 
+class FusedMoEFP8Benchmark(base.GenericBenchmarkExcluse1D):
+    DEFAULT_SHAPE_DESC = "num_tokens, num_experts, hidden_size, intermediate_size, topk"
+
+    def set_shapes(self, shape_file_path=None):
+        _ = shape_file_path
+        self.shapes = list(_SHAPES)
+
+
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not (HAS_VLLM_FUSED_MOE and _SUPPORTS_FP8),
-    reason="requires vLLM and native FP8 support (per vendor documentation)",
+    not (_SUPPORTS_FP8 and flaggems_vllm.vendor_name in _FP8_LAYER_VENDORS),
+    reason="requires vLLM and a validated layer-level FP8 MoE baseline",
 )
 def test_fused_moe_fp8():
-    """
-    Benchmark FlagGems vs vLLM fused_experts_impl with FP8 W8A8 quantization.
-    """
+    """Benchmark FlagGems against vLLM's FP8 W8A8 FusedMoE layer."""
     bench = FusedMoEFP8Benchmark(
+        input_fn=_input_fn,
         op_name="fused_experts_impl",
-        torch_op=_vllm_fused_moe_fp8_wrapper,
+        torch_op=_vllm_layer_op,
+        gems_op=_gems_op,
         dtypes=[torch.bfloat16],
     )
-    bench.set_gems(_gems_fused_moe_fp8_wrapper)
     bench.run()
+

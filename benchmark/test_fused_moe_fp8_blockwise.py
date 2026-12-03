@@ -12,8 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-import inspect
-from math import ceil
+import os
 
 import pytest
 import torch
@@ -21,201 +20,190 @@ import torch
 import flaggems_vllm
 
 from . import base
+from .test_fused_moe import _SHAPES
+
+_E4M3 = torch.float8_e4m3fn
+_FMAX = torch.finfo(_E4M3).max
+_BLOCK = (128, 128)
 
 # Per-vendor native compute precision: (fp8, int8), per vendor documentation.
-# A device that reports CUDA capability in the Hopper range is not enough: some
-# non-NVIDIA backends report device="cuda" with a Hopper-like capability while
-# their hardware has no native FP8 path. Vendors left unlisted are skipped.
 _OFFICIAL_PRECISION = {
-    "nvidia": (True, True),  # Hopper tensor cores support FP8/FP16 mixed precision
-    "mthreads": (True, True),  # hardware-native FP8 compute
-    "hygon": (False, True),  # only the BW1100 (gfx938) generation has an FP8 path
-    "metax": (False, True),  # no FP8 in the compiler MMA intrinsics
-    "thead": (False, True),  # FP8 is not part of the 810E precision list
+    "nvidia": (True, True),
+    "mthreads": (True, True),
+    "hygon": (False, True),
+    "metax": (False, True),
+    "thead": (False, True),
     "ascend": (False, True),
 }
 _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(
     flaggems_vllm.vendor_name, (False, False)
 )
 
-# Vendor has native FP8, but this vLLM build lacks the block-wise quant op.
-_FP8_BLOCKWISE_UNSUPPORTED = {
-    "mthreads",  # no _C.per_token_group_fp8_quant
-}
+# The layer-level FP8 baseline below is wired for NVIDIA first; other vendors
+# are added as their Fp8MoEMethod is validated.
+_FP8_LAYER_VENDORS = {"nvidia"}
 
 
-try:
-    from vllm.model_executor.layers.fused_moe.fused_moe import (
-        fused_experts_impl as vllm_fused_experts_impl,
+def _quant_block_weights(num_experts, n, k, weight_scale, device):
+    """Quantize random expert weights to FP8 with 128x128 block scales."""
+    bn, bk = _BLOCK
+    w_q = torch.empty(num_experts, n, k, dtype=_E4M3, device=device)
+    scale_inv = torch.empty(
+        num_experts, n // bn, k // bk, dtype=torch.float32, device=device
     )
+    for e in range(num_experts):
+        w = torch.randn(n, k, device=device, dtype=torch.float16) * weight_scale
+        wb = w.view(n // bn, bn, k // bk, bk)
+        amax = wb.abs().amax(dim=(1, 3), keepdim=True).clamp(min=1e-10)
+        scale_inv[e] = (amax / _FMAX).squeeze(-1).squeeze(-2)
+        w_q[e] = (wb / amax * _FMAX).clamp(-_FMAX, _FMAX).to(_E4M3).view(n, k)
+    return w_q, scale_inv
 
-    HAS_VLLM_FUSED_MOE = True
-except ImportError:
-    HAS_VLLM_FUSED_MOE = False
 
-
-def _supports_keyword(op, keyword):
-    try:
-        parameters = inspect.signature(op).parameters
-    except (TypeError, ValueError):
-        return False
-    return keyword in parameters or any(
-        parameter.kind is inspect.Parameter.VAR_KEYWORD
-        for parameter in parameters.values()
+def _input_fn(shape, dtype, device):
+    num_tokens, num_experts, hidden_size, intermediate_size, topk = shape
+    topk = min(topk, num_experts)
+    torch.manual_seed(0)
+    hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
+    w1, w1_scale = _quant_block_weights(
+        num_experts, 2 * intermediate_size, hidden_size,
+        hidden_size ** -0.5, device,
     )
-
-
-# vLLM versions differ: newer ones require ``inplace`` (no default), older ones
-# do not accept the keyword at all.
-VLLM_FUSED_MOE_SUPPORTS_INPLACE = HAS_VLLM_FUSED_MOE and _supports_keyword(
-    vllm_fused_experts_impl, "inplace"
-)
-
-
-DEFAULT_BLOCK_SHAPE = [128, 128]
-
-
-class FusedMoEFP8BlockwiseBenchmark(base.Benchmark):
-    """
-    Benchmark for fused_experts_impl with FP8 W8A8 block-wise quantization.
-
-    Weights are stored in FP8 E4M3 and accompanied by block scales.
-    Activations are dynamically quantized per-token per-group inside the kernel.
-    """
-
-    def __init__(self, op_name, torch_op, dtypes):
-        super().__init__(op_name=op_name, torch_op=torch_op, dtypes=dtypes)
-        self.block_shape = DEFAULT_BLOCK_SHAPE
-
-    def set_shapes(self, shape_file_path=None):
-        # (num_tokens, num_experts, hidden_size, intermediate_size, topk)
-        self.shapes = [
-            # Mixtral-like shapes
-            (1, 8, 4096, 14336, 2),
-            (4, 8, 4096, 14336, 2),
-            (16, 8, 4096, 14336, 2),
-            (64, 8, 4096, 14336, 2),
-            (128, 8, 4096, 14336, 2),
-            (256, 8, 4096, 14336, 2),
-            (512, 8, 4096, 14336, 2),
-            # DeepSeek-V3-like shapes (TP=8 shard)
-            (1, 256, 7168, 2048, 8),
-            (4, 256, 7168, 2048, 8),
-            (16, 256, 7168, 2048, 8),
-            (64, 256, 7168, 2048, 8),
-            (128, 256, 7168, 2048, 8),
-            (256, 256, 7168, 2048, 8),
-            # Qwen3.6-35B-A3B (real production shapes, representative subset)
-            (1, 256, 2048, 128, 8),
-            (16, 256, 2048, 128, 8),
-            (64, 256, 2048, 128, 8),
-            (512, 256, 2048, 128, 8),
-            (1035, 256, 2048, 128, 8),
-            # Qwen3.5-397B-A17B
-            (1, 512, 4096, 1024, 10),
-            (4, 512, 4096, 1024, 10),
-            (16, 512, 4096, 1024, 10),
-            (64, 512, 4096, 1024, 10),
-            (128, 512, 4096, 1024, 10),
-            (256, 512, 4096, 1024, 10),
-        ]
-
-    def get_input_iter(self, cur_dtype):
-        del cur_dtype
-        for config in self.shapes:
-            yield from self._fp8_blockwise_input_fn(config)
-
-    def _fp8_blockwise_input_fn(self, config):
-        num_tokens, num_experts, hidden_size, intermediate_size, topk = config
-        block_n, block_k = self.block_shape
-        device = flaggems_vllm.device
-        dtype = torch.bfloat16
-
-        hidden_states = torch.randn(num_tokens, hidden_size, device=device, dtype=dtype)
-        w1_fp8 = (
-            torch.randn(
-                num_experts,
-                intermediate_size * 2,
-                hidden_size,
-                device=device,
-                dtype=torch.bfloat16,
-            )
-            * (1.0 / hidden_size**0.5)
-        ).to(torch.float8_e4m3fn)
-        w2_fp8 = (
-            torch.randn(
-                num_experts,
-                hidden_size,
-                intermediate_size,
-                device=device,
-                dtype=torch.bfloat16,
-            )
-            * (1.0 / intermediate_size**0.5)
-        ).to(torch.float8_e4m3fn)
-
-        w1_scale = (
-            torch.rand(
-                num_experts,
-                ceil(intermediate_size * 2 / block_n),
-                ceil(hidden_size / block_k),
-                device=device,
-                dtype=torch.float32,
-            )
-            + 0.01
-        )
-        w2_scale = (
-            torch.rand(
-                num_experts,
-                ceil(hidden_size / block_n),
-                ceil(intermediate_size / block_k),
-                device=device,
-                dtype=torch.float32,
-            )
-            + 0.01
-        )
-
-        gating = torch.randn(
-            num_tokens, num_experts, device=device, dtype=torch.float32
-        )
-        topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
-        topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
-        topk_weights = topk_weights.to(torch.float32)
-
-        yield (
-            hidden_states,
-            w1_fp8,
-            w2_fp8,
-            w1_scale,
-            w2_scale,
-            topk_weights,
-            topk_ids,
-        )
-
-
-def _vllm_fused_moe_fp8_blockwise_wrapper(
-    hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
-):
-    """Wrapper to call vllm fused_experts_impl with block-wise FP8."""
-    kwargs = {"inplace": False} if VLLM_FUSED_MOE_SUPPORTS_INPLACE else {}
-    return vllm_fused_experts_impl(
-        hidden_states.clone(),
+    w2, w2_scale = _quant_block_weights(
+        num_experts, hidden_size, intermediate_size,
+        intermediate_size ** -0.5, device,
+    )
+    gating = torch.randn(num_tokens, num_experts, device=device, dtype=torch.float32)
+    topk_weights, topk_ids = torch.topk(torch.softmax(gating, dim=-1), topk, dim=-1)
+    topk_weights = topk_weights / topk_weights.sum(dim=-1, keepdim=True)
+    yield (
+        hidden_states,
         w1,
         w2,
+        w1_scale,
+        w2_scale,
         topk_weights,
-        topk_ids,
-        activation="silu",
-        use_fp8_w8a8=True,
-        w1_scale=w1_scale,
-        w2_scale=w2_scale,
-        block_shape=DEFAULT_BLOCK_SHAPE,
-        **kwargs,
+        topk_ids.to(torch.int32),
     )
 
 
-def _gems_fused_moe_fp8_blockwise_wrapper(
+_LAYER_CACHE = {}
+_LAST_KEY = {}
+_DIST_READY = False
+
+
+def _ensure_dist():
+    global _DIST_READY
+    if _DIST_READY:
+        return
+    from vllm.distributed import (
+        init_distributed_environment,
+        initialize_model_parallel,
+    )
+    from vllm.platforms import current_platform
+
+    try:
+        init_distributed_environment(
+            world_size=1,
+            rank=0,
+            local_rank=0,
+            backend=current_platform.dist_backend,
+            distributed_init_method="file:///tmp/fp8_layer_dist_" + str(os.getpid()),
+        )
+    except (AssertionError, RuntimeError):
+        pass
+    try:
+        initialize_model_parallel(1, 1)
+    except AssertionError:
+        pass
+    _DIST_READY = True
+
+
+def _get_layer(num_experts, hidden_size, intermediate_size, topk, dtype, force=False):
+    from vllm.config import VllmConfig, set_current_vllm_config
+    from vllm.config.parallel import ParallelConfig
+    from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+    from vllm.v1.worker.workspace import init_workspace_manager
+
+    if force:
+        _LAYER_CACHE.clear()
+        _LAST_KEY.clear()
+        torch.cuda.empty_cache()
+    key = (num_experts, hidden_size, intermediate_size, topk, dtype)
+    if key not in _LAYER_CACHE:
+        if _LAYER_CACHE:
+            _LAYER_CACHE.clear()
+            _LAST_KEY.clear()
+            torch.cuda.empty_cache()
+        ctx = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=1))
+        prev = torch.get_default_device()
+        torch.set_default_device("cuda")
+        try:
+            with set_current_vllm_config(ctx):
+                _ensure_dist()
+                init_workspace_manager(torch.device("cuda"))
+                runner = FusedMoEFactory(
+                    num_experts=num_experts,
+                    top_k=topk,
+                    hidden_size=hidden_size,
+                    intermediate_size=intermediate_size,
+                    params_dtype=dtype,
+                    quant_config=Fp8Config(weight_block_size=list(_BLOCK)),
+                    tp_size=1,
+                    dp_size=1,
+                    pcp_size=1,
+                )
+        finally:
+            torch.set_default_device(prev)
+        experts = getattr(runner, "routed_experts", runner)
+        _LAYER_CACHE[key] = (experts, experts.quant_method, ctx)
+    return _LAYER_CACHE[key]
+
+
+def _vllm_layer_op(
     hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
 ):
-    """Wrapper to call FlagGems fused_experts_impl with block-wise FP8."""
+    """Run vLLM's production FP8 block-wise expert method (layer-level baseline)."""
+    from vllm.config import set_current_vllm_config
+    from vllm.forward_context import set_forward_context
+
+    num_experts, _, hidden_size = w1.shape
+    intermediate_size = w2.shape[2]
+    topk = topk_ids.shape[1]
+    key = (
+        w1.data_ptr(),
+        w2.data_ptr(),
+        w1_scale.data_ptr(),
+        w2_scale.data_ptr(),
+        topk,
+        hidden_states.dtype,
+    )
+    force = _LAST_KEY.get("block") != key
+    experts, qm, ctx = _get_layer(
+        num_experts, hidden_size, intermediate_size, topk, hidden_states.dtype,
+        force=force,
+    )
+    if force:
+        with set_current_vllm_config(ctx):
+            experts.w13_weight.data.copy_(w1)
+            experts.w2_weight.data.copy_(w2)
+            experts.w13_weight_scale_inv.data.copy_(w1_scale)
+            experts.w2_weight_scale_inv.data.copy_(w2_scale)
+            qm.process_weights_after_loading(experts)
+        _LAST_KEY["block"] = key
+    with torch.no_grad(), set_current_vllm_config(ctx), set_forward_context(None, ctx):
+        return qm.apply(
+            layer=experts,
+            x=hidden_states,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            shared_experts=None,
+            shared_experts_input=None,
+        )
+
+
+def _gems_op(hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids):
     return flaggems_vllm.ops_experts_impl(
         hidden_states,
         w1,
@@ -225,25 +213,31 @@ def _gems_fused_moe_fp8_blockwise_wrapper(
         use_fp8_w8a8=True,
         w1_scale=w1_scale,
         w2_scale=w2_scale,
-        block_shape=DEFAULT_BLOCK_SHAPE,
+        block_shape=list(_BLOCK),
     )
+
+
+class FusedMoEFP8BlockwiseBenchmark(base.GenericBenchmarkExcluse1D):
+    DEFAULT_SHAPE_DESC = "num_tokens, num_experts, hidden_size, intermediate_size, topk"
+
+    def set_shapes(self, shape_file_path=None):
+        _ = shape_file_path
+        self.shapes = list(_SHAPES)
 
 
 @pytest.mark.fused_experts_impl
 @pytest.mark.skipif(
-    not (HAS_VLLM_FUSED_MOE and _SUPPORTS_FP8)
-    or flaggems_vllm.vendor_name in _FP8_BLOCKWISE_UNSUPPORTED,
-    reason="requires vLLM, native FP8 support and the block-wise quant op "
-    "(per vendor documentation and vLLM build)",
+    not (_SUPPORTS_FP8 and flaggems_vllm.vendor_name in _FP8_LAYER_VENDORS),
+    reason="requires vLLM and a validated layer-level FP8 MoE baseline",
 )
 def test_fused_moe_fp8_blockwise():
-    """
-    Benchmark FlagGems vs vLLM fused_experts_impl with FP8 W8A8 block-wise quantization.
-    """
+    """Benchmark FlagGems against vLLM's FP8 block-wise FusedMoE layer."""
     bench = FusedMoEFP8BlockwiseBenchmark(
+        input_fn=_input_fn,
         op_name="fused_experts_impl",
-        torch_op=_vllm_fused_moe_fp8_blockwise_wrapper,
+        torch_op=_vllm_layer_op,
+        gems_op=_gems_op,
         dtypes=[torch.bfloat16],
     )
-    bench.set_gems(_gems_fused_moe_fp8_blockwise_wrapper)
     bench.run()
+
