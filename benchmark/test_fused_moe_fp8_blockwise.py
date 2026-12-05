@@ -42,7 +42,37 @@ _SUPPORTS_FP8, _SUPPORTS_INT8 = _OFFICIAL_PRECISION.get(VENDOR, (False, False))
 
 # The layer-level FP8 baseline below is wired for NVIDIA first; other vendors
 # are added as their Fp8MoEMethod is validated.
-_FP8_LAYER_VENDORS = {"nvidia"}
+_FP8_LAYER_VENDORS = {"nvidia", "mthreads"}
+_MUSA_VENDOR = "mthreads"
+
+
+def _is_mthreads():
+    return VENDOR == _MUSA_VENDOR
+
+
+def _empty_cache():
+    if _is_mthreads():
+        torch.musa.empty_cache()
+    else:
+        torch.cuda.empty_cache()
+
+
+def _prepare_mthreads_imports():
+    """Import the vLLM-MUSA patch points before the layer is built."""
+    import vllm.model_executor.layers.fused_moe.fused_moe  # noqa: F401
+    import vllm_musa  # noqa: F401
+    import vllm_musa.model_executor  # noqa: F401
+    from vllm_musa.patches import apply_object_patches
+
+    apply_object_patches()
+
+
+def _mthreads_platform_ready():
+    if VENDOR != _MUSA_VENDOR:
+        return True
+    from vllm.platforms import current_platform
+
+    return current_platform.is_musa()
 
 _SHAPES = [
     # Mixtral-like
@@ -158,7 +188,9 @@ def _ensure_dist():
     _DIST_READY = True
 
 
-def _get_layer(num_experts, hidden_size, intermediate_size, topk, dtype, force=False):
+def _get_layer(
+    num_experts, hidden_size, intermediate_size, topk, dtype, force=False, device="cuda"
+):
     from vllm.config import VllmConfig, set_current_vllm_config
     from vllm.config.parallel import ParallelConfig
     from vllm.model_executor.layers.fused_moe import FusedMoEFactory
@@ -168,20 +200,22 @@ def _get_layer(num_experts, hidden_size, intermediate_size, topk, dtype, force=F
     if force:
         _LAYER_CACHE.clear()
         _LAST_KEY.clear()
-        torch.cuda.empty_cache()
+        _empty_cache()
     key = (num_experts, hidden_size, intermediate_size, topk, dtype)
     if key not in _LAYER_CACHE:
         if _LAYER_CACHE:
             _LAYER_CACHE.clear()
             _LAST_KEY.clear()
-            torch.cuda.empty_cache()
+            _empty_cache()
         ctx = VllmConfig(parallel_config=ParallelConfig(tensor_parallel_size=1))
+        if _is_mthreads():
+            _prepare_mthreads_imports()
         previous = torch.get_default_device()
-        torch.set_default_device("cuda")
+        torch.set_default_device(device)
         try:
             with set_current_vllm_config(ctx):
                 _ensure_dist()
-                init_workspace_manager(torch.device("cuda"))
+                init_workspace_manager(torch.device(device))
                 runner = FusedMoEFactory(
                     num_experts=num_experts,
                     top_k=topk,
@@ -221,7 +255,7 @@ def _vllm_layer_op(
     force = _LAST_KEY.get("block") != key
     experts, qm, ctx = _get_layer(
         num_experts, hidden_size, intermediate_size, topk, hidden_states.dtype,
-        force=force,
+        force=force, device=hidden_states.device,
     )
     if force:
         with set_current_vllm_config(ctx):
