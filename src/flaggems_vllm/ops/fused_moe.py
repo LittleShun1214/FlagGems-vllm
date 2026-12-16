@@ -531,7 +531,9 @@ def get_default_config(
             group_m = 2
             num_stages = 4
 
-        smem_per_stage = (block_m * block_k + block_k * block_n) * 2
+        # PAIR_GATE_UP_DOT keeps two B tiles live per pipeline stage.
+        b_tiles = 2 if use_gemm1_fast_path else 1
+        smem_per_stage = (block_m * block_k + b_tiles * block_k * block_n) * 2
         while num_stages > 2 and smem_per_stage * num_stages > 200_000:
             num_stages -= 1
 
