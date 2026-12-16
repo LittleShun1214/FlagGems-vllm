@@ -462,7 +462,15 @@ def _hygon_production_available():
 
             _HYGON_PRODUCTION_AVAILABLE = True
         except Exception:
-            _HYGON_PRODUCTION_AVAILABLE = False
+            try:
+                # Newer Hygon stacks expose the hcu_adapter platform/runtime
+                # plugin instead of vllm_hcu. Keep the old import above for
+                # legacy images and probe the current platform plugin here.
+                import hcu_adapter  # noqa: F401
+
+                _HYGON_PRODUCTION_AVAILABLE = True
+            except Exception:
+                _HYGON_PRODUCTION_AVAILABLE = False
     return _HYGON_PRODUCTION_AVAILABLE
 
 
