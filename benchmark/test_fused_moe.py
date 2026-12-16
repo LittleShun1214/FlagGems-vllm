@@ -447,13 +447,13 @@ def mthreads_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
             )
 
 
-_HYGON_PRODUCTION_AVAILABLE = None
+_HYGON_PLUGIN_KIND = None
 
 
-def _hygon_production_available():
-    """Return whether the vLLM-HCU production plugin can be imported."""
-    global _HYGON_PRODUCTION_AVAILABLE
-    if _HYGON_PRODUCTION_AVAILABLE is None:
+def _hygon_plugin_kind():
+    """Return the HCU production plugin generation available in this process."""
+    global _HYGON_PLUGIN_KIND
+    if _HYGON_PLUGIN_KIND is None:
         # The HCU production recipe selects AITER explicitly. Set the flags
         # before the first vLLM import so vllm.envs sees them.
         os.environ.setdefault("VLLM_ROCM_USE_AITER", "1")
@@ -461,7 +461,7 @@ def _hygon_production_available():
         try:
             import vllm_hcu  # noqa: F401
 
-            _HYGON_PRODUCTION_AVAILABLE = True
+            _HYGON_PLUGIN_KIND = "vllm_hcu"
         except Exception:
             try:
                 # Newer Hygon stacks expose the hcu_adapter platform/runtime
@@ -469,10 +469,35 @@ def _hygon_production_available():
                 # legacy images and probe the current platform plugin here.
                 import hcu_adapter  # noqa: F401
 
-                _HYGON_PRODUCTION_AVAILABLE = True
+                _HYGON_PLUGIN_KIND = "hcu_adapter"
             except Exception:
-                _HYGON_PRODUCTION_AVAILABLE = False
-    return _HYGON_PRODUCTION_AVAILABLE
+                _HYGON_PLUGIN_KIND = ""
+    return _HYGON_PLUGIN_KIND
+
+
+def _hygon_production_available():
+    """Return whether the vLLM-HCU production plugin can be imported."""
+    return bool(_hygon_plugin_kind())
+
+
+def _ensure_hygon_runtime():
+    """Initialize the hcu_adapter runtime before constructing synthetic layers."""
+    if _hygon_plugin_kind() != "hcu_adapter" or _CACHE.get("hygon_runtime_ready"):
+        return
+
+    from vllm.platforms import current_platform
+
+    if getattr(current_platform, "device_name", "") != "hcu":
+        raise RuntimeError(
+            "hcu_adapter is installed, but vLLM selected "
+            f"{type(current_platform).__name__} instead of HcuPlatform; "
+            "unset VLLM_PLUGINS or set it to hcu_adapter before starting Python."
+        )
+
+    from vllm.plugins import load_general_plugins
+
+    load_general_plugins()
+    _CACHE["hygon_runtime_ready"] = True
 
 
 def _hygon_make_vllm_config():
@@ -482,6 +507,7 @@ def _hygon_make_vllm_config():
     when only the FusedMoE layer is needed. A tiny synthetic Llama config
     satisfies that contract without downloading or loading real weights.
     """
+    _ensure_hygon_runtime()
     if "hygon_vllm_config" in _CACHE:
         return _CACHE["hygon_vllm_config"]
 
@@ -569,7 +595,7 @@ def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype)
 
     ctx = _hygon_make_vllm_config()
     # vLLM 0.29 exposes the backend on KernelConfig; older releases use the
-    # AITER environment flags set by _hygon_production_available().
+    # AITER environment flags set by _hygon_plugin_kind().
     if hasattr(ctx, "kernel_config"):
         try:
             ctx.kernel_config.moe_backend = "aiter"
