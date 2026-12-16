@@ -28,6 +28,7 @@ import pytest
 import torch
 
 import flaggems_vllm
+from flaggems_vllm.runtime import torch_device_fn
 
 from . import base
 
@@ -517,8 +518,8 @@ def _hygon_make_vllm_config():
     return _CACHE["hygon_vllm_config"]
 
 
-def _release_hygon_layer():
-    """Drop the previous synthetic layer from vLLM's layer registry."""
+def _release_moe_layer():
+    """Drop cached vLLM layer/experts and per-shape keys, then free device memory."""
     layer = _CACHE.get("layer")
     ctx = _CACHE.get("ctx")
     if layer is not None and ctx is not None:
@@ -530,10 +531,22 @@ def _release_hygon_layer():
                 compilation.static_all_moe_layers.remove(name)
             except ValueError:
                 pass
-    _CACHE["layer"] = None
-    _CACHE["experts"] = None
+    for key in (
+        "layer",
+        "experts",
+        "ctx",
+        "key",
+        "nvidia_key",
+        "metax_struct",
+        "metax_weight_key",
+        "mthreads_struct",
+        "mthreads_weight_key",
+        "hygon_struct",
+        "hygon_weight_key",
+    ):
+        _CACHE[key] = None
     gc.collect()
-    torch.cuda.empty_cache()
+    torch_device_fn.empty_cache()
 
 
 def _build_hygon_layer(num_experts, hidden_size, intermediate_size, topk, dtype):
@@ -623,7 +636,7 @@ def hygon_fused_moe_op(hidden_states, w1, w2, topk_weights, topk_ids):
         hidden_states.dtype,
     )
     if struct_key != _CACHE.get("hygon_struct"):
-        _release_hygon_layer()
+        _release_moe_layer()
         _build_hygon_layer(
             num_experts, hidden_size, intermediate_size, topk, hidden_states.dtype
         )
@@ -750,6 +763,16 @@ class FusedMoEBenchmark(base.GenericBenchmarkExcluse1D):
     def set_shapes(self, shape_file_path=None):
         _ = shape_file_path
         self.shapes = list(_SHAPES)
+
+    def get_input_iter(self, dtype):
+        try:
+            for shape in self.shapes:
+                # Release the cached production MoE layer before allocating the
+                # next shape's weights; the layer can retain tens of GiB.
+                _release_moe_layer()
+                yield from self.input_fn(shape, dtype, self.device)
+        finally:
+            _release_moe_layer()
 
 
 @pytest.mark.fused_experts_impl

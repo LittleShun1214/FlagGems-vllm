@@ -772,6 +772,7 @@ class Benchmark:
                     pytest.fail(str(e))
 
                 metric = BenchmarkMetrics()
+                args = kwargs = None
                 # Attach profiling time-share metadata when --model-profile
                 # was supplied.  The same metadata applies to every shape
                 # inside this op because it comes from op-level profiling.
@@ -950,6 +951,8 @@ class Benchmark:
                     pytest.fail(str(e))  # raise exception again
                 finally:
                     metrics.append(metric)
+                    input = None
+                    args = kwargs = None
                     gc.collect()
 
             result = BenchmarkResult(
